@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Prepare the build context of the extension catalog image in OUT_DIR (default: build/catalog),
+# without building it.
+#
+# `yarn publish-pkgs -c` assembles the context in tmp/container, builds it with docker/podman
+# for the local platform only, and then deletes tmp/ and dist-pkg/. We want a multi-arch image
+# on a pinned base image, so a `docker` shim on PATH copies the context instead of building.
+# Then build it with:
+#   docker buildx build --platform linux/amd64,linux/arm64 -f OUT_DIR/package/Dockerfile OUT_DIR
+#   podman build --platform linux/amd64,linux/arm64 --manifest IMG -f OUT_DIR/package/Dockerfile OUT_DIR
+#
+# Usage: scripts/catalog-context [OUT_DIR]   (run `yarn build-pkg support-bundle` first)
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT=${1:-$ROOT/build/catalog}
+case "$OUT" in /*) ;; *) OUT=$PWD/$OUT ;; esac
+# The shell's template uses an unpinned bci-base; pin it to a digest that is known to work.
+BASE_IMAGE=${BASE_IMAGE:-registry.suse.com/bci/bci-base:15.7@sha256:79595412dc8da75bac1a5f9cc75c7d579523dbeeb6fc594d10b22967819760c3}
+
+SHIM=$(mktemp -d)
+trap 'rm -rf "$SHIM"' EXIT
+cat > "$SHIM/docker" <<EOF
+#!/usr/bin/env bash
+# Stand-in for docker used by publish-pkgs: copy the build context, build nothing.
+case "\${1:-}" in
+  build) rm -rf "$OUT" && mkdir -p "$OUT" && cp -R . "$OUT"/ && echo "catalog context copied to $OUT" ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$SHIM/docker"
+
+cd "$ROOT"
+# What an earlier publish-pkgs run left at the top level would end up in the catalog.
+rm -rf "$ROOT/assets" "$ROOT/index.yaml" "$ROOT/charts" "$ROOT/extensions"
+# A registry must be given for publish-pkgs to reach the build step; nothing is pushed. Its
+# output is shown when it or a check of its result fails (it can exit 0 after a failed step).
+LOG="$SHIM/publish-pkgs.log"
+fail() {
+  echo "--- publish-pkgs output ---" >&2
+  cat "$LOG" >&2
+  echo "---" >&2
+  echo "$*" >&2
+  exit 1
+}
+PATH="$SHIM:$PATH" yarn -s publish-pkgs -c -f -r placeholder.invalid -o placeholder >"$LOG" 2>&1 || fail "publish-pkgs failed"
+
+DOCKERFILE="$OUT/package/Dockerfile"
+[ -f "$DOCKERFILE" ] || fail "catalog context missing: $DOCKERFILE"
+sed -i.bak "s#^FROM registry.suse.com/bci/bci-base:15.7\$#FROM ${BASE_IMAGE}#" "$DOCKERFILE" && rm -f "$DOCKERFILE.bak"
+grep -q "^FROM ${BASE_IMAGE}\$" "$DOCKERFILE" || fail "base image not pinned in $DOCKERFILE"
+# The served index must not claim Rancher certification (charts/ui-plugin-server is the shell's
+# template for the catalog server itself and is not served as our chart).
+if grep -Eqs "catalog\.cattle\.io/certified:[[:space:]]*[\"']?rancher" "$OUT/index.yaml" "$OUT/plugin/index.yaml"; then
+  fail "the served chart index still claims catalog.cattle.io/certified: rancher"
+fi
+grep -q "catalog.cattle.io/certified: other" "$OUT/index.yaml" 2>/dev/null || fail "certified annotation missing in $OUT/index.yaml"
+echo "$OUT"

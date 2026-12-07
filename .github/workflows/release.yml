@@ -1,0 +1,149 @@
+# On a tag vX.Y.Z: build the extension catalog image for amd64 and arm64 and push it to
+# ghcr.io/<owner>/ui-extension-support-bundle-extension:X.Y.Z with the workflow's token.
+# Admins then add it in Rancher under Extensions > Manage Extension Catalogs.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ui-extension-support-bundle-extension
+  # The shell's catalog Dockerfile uses an unpinned bci-base; pin it to a known-good digest.
+  BASE_IMAGE: registry.suse.com/bci/bci-base:15.7@sha256:79595412dc8da75bac1a5f9cc75c7d579523dbeeb6fc594d10b22967819760c3
+  # Tools for publish-pkgs, pinned by version and checksum (release checksums of each project).
+  YQ_VERSION: v4.54.3
+  YQ_SHA256_AMD64: 129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
+  YQ_SHA256_ARM64: 89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
+  HELM_VERSION: v3.19.0
+  HELM_SHA256_AMD64: a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+  HELM_SHA256_ARM64: 440cf7add0aee27ebc93fada965523c1dc2e0ab340d4348da2215737fc0d76ad
+
+jobs:
+  catalog-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # First: later steps use jq. Without sudo (or as root) the tools go to ~/.local/bin.
+      - name: Image owner
+        run: echo "ORG=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
+      - name: Tools (jq, yq, helm)
+        run: |
+          set -euo pipefail
+          SUDO=""
+          if [ "$(id -u)" != 0 ] && command -v sudo >/dev/null; then SUDO=sudo; fi
+          BIN=/usr/local/bin
+          if [ "$(id -u)" != 0 ] && [ -z "$SUDO" ]; then
+            BIN=$HOME/.local/bin
+            mkdir -p "$BIN"
+            echo "$BIN" >> "$GITHUB_PATH"
+          fi
+          case "$(uname -m)" in
+            x86_64|amd64) ARCH=amd64; YQ_SHA=$YQ_SHA256_AMD64; HELM_SHA=$HELM_SHA256_AMD64 ;;
+            aarch64|arm64) ARCH=arm64; YQ_SHA=$YQ_SHA256_ARM64; HELM_SHA=$HELM_SHA256_ARM64 ;;
+            *) echo "unsupported runner architecture $(uname -m)" >&2; exit 1 ;;
+          esac
+          TMP=$(mktemp -d)
+          if ! command -v jq >/dev/null; then
+            if command -v apt-get >/dev/null && { [ -n "$SUDO" ] || [ "$(id -u)" = 0 ]; }; then
+              $SUDO apt-get update -q && $SUDO apt-get install -y -q jq
+            else
+              echo "jq is missing and cannot be installed without apt-get and root" >&2
+              exit 1
+            fi
+          fi
+          if ! command -v yq >/dev/null; then
+            curl -fsSL -o "$TMP/yq" "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_${ARCH}"
+            echo "${YQ_SHA}  $TMP/yq" | sha256sum -c -
+            $SUDO install -m 0755 "$TMP/yq" "$BIN/yq"
+          fi
+          if ! command -v helm >/dev/null; then
+            curl -fsSL -o "$TMP/helm.tgz" "https://get.helm.sh/helm-${HELM_VERSION}-linux-${ARCH}.tar.gz"
+            echo "${HELM_SHA}  $TMP/helm.tgz" | sha256sum -c -
+            tar -xzf "$TMP/helm.tgz" -C "$TMP"
+            $SUDO install -m 0755 "$TMP/linux-${ARCH}/helm" "$BIN/helm"
+          fi
+          rm -rf "$TMP"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: yarn
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Check that the tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(jq -r .version pkg/support-bundle/package.json)
+          if [ "${GITHUB_REF_NAME#v}" != "$version" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package version ${version}" >&2
+            exit 1
+          fi
+
+      - name: Gates
+        run: |
+          yarn lint
+          yarn test:ci
+
+      - name: Build the package and the catalog image context
+        # publish-pkgs deletes its own build context, so scripts/catalog-context keeps a copy in
+        # build/catalog, pins BASE_IMAGE and fails if the served chart index claims to be
+        # Rancher-certified (package.json sets catalog.cattle.io/certified: other).
+        run: |
+          yarn build-pkg support-bundle
+          scripts/catalog-context build/catalog
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image tag
+        id: tag
+        run: echo "tag=$(jq -r .version pkg/support-bundle/package.json)" >> "$GITHUB_OUTPUT"
+
+      # A version is published once: a manual run (or a re-run) must not replace an image that
+      # clusters may already use. Bump the version for a new image.
+      - name: Refuse to overwrite an existing version
+        shell: bash
+        run: |
+          set -uo pipefail
+          ref="${REGISTRY}/${ORG}/${IMAGE_NAME}:${{ steps.tag.outputs.tag }}"
+          if out=$(docker buildx imagetools inspect "$ref" 2>&1); then
+            echo "$ref already exists; not overwriting it" >&2
+            exit 1
+          fi
+          if ! grep -qiE 'not found|manifest unknown|name unknown|404' <<<"$out"; then
+            echo "cannot tell whether $ref exists:" >&2
+            echo "$out" >&2
+            exit 1
+          fi
+
+      - name: Build and push the catalog image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: build/catalog
+          file: build/catalog/package/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.REGISTRY }}/${{ env.ORG }}/${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.tag }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: Digest
+        run: echo "Pushed ${{ env.REGISTRY }}/${{ env.ORG }}/${{ env.IMAGE_NAME }}@${{ steps.push.outputs.digest }}"
