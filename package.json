@@ -1,6 +1,7 @@
 {
   "name": "support-bundle-extension",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": false,
   "engines": {
     "node": ">=24"
